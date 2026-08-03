@@ -1,0 +1,19 @@
+# Build outputs
+build/
+dist/
+release/
+.tools/
+.hermes/
+
+# Existing local/runtime files
+.venv/
+.build-venv/
+__pycache__/
+*.py[cod]
+*.log
+.env
+.env.*
+settings.json
+*.secrets.json
+.pytest_cache/
+.meshcore_py_reference/

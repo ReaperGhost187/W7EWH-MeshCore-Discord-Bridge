@@ -1,0 +1,5 @@
+PySide6==6.11.1
+pyserial==3.5
+requests==2.34.2
+meshcore==2.3.8
+discord.py==2.7.1
