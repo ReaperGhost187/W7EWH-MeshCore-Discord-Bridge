@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import replace
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -18,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -26,6 +29,8 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
+    QStyle,
+    QSystemTrayIcon,
 )
 from serial.tools import list_ports
 
@@ -172,6 +177,9 @@ class MainWindow(QMainWindow):
         self.resize(1080, 760)
         self.setMinimumSize(900, 650)
         self.setStyleSheet(DARK_STYLESHEET)
+        self._quitting = False
+        self._shutdown_complete = False
+        self._tray_notice_shown = False
         self._settings = load_settings()
         self._routes = list(self._settings.routes)
         self._discord_channels: list[dict[str, str]] = []
@@ -187,6 +195,7 @@ class MainWindow(QMainWindow):
         self._log_emitter = LogEmitter()
         self._log_handler = GuiLogHandler(self._log_emitter)
         self._build_ui()
+        self._configure_system_tray()
         self._connect_signals()
         self._configure_logging()
         self.refresh_ports()
@@ -194,6 +203,57 @@ class MainWindow(QMainWindow):
         self._set_mesh_state("disconnected", "Select W7EWHPC and connect")
         self._set_bot_state("disconnected", "Add routes, then start the bot")
         LOGGER.info("%s started. Settings: %s", APP_NAME, settings_path())
+
+    def _configure_system_tray(self) -> None:
+        icon = QIcon(sys.executable)
+        if icon.isNull():
+            icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        self.setWindowIcon(icon)
+
+        self.tray_menu = QMenu()
+        self.open_action = QAction(f"Open {APP_NAME}", self)
+        self.exit_action = QAction("Exit", self)
+        self.open_action.triggered.connect(self.show_from_tray)
+        self.exit_action.triggered.connect(self.quit_application)
+        self.tray_menu.addAction(self.open_action)
+        self.tray_menu.addAction(self.exit_action)
+
+        self.tray_icon = QSystemTrayIcon(icon, self)
+        self.tray_icon.setToolTip(APP_NAME)
+        self.tray_icon.setContextMenu(self.tray_menu)
+        self.tray_icon.activated.connect(self._tray_activated)
+        self._tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+        if self._tray_available:
+            self.tray_icon.show()
+
+    def _tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in {
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        }:
+            self.show_from_tray()
+
+    def show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_application(self) -> None:
+        self._quitting = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _shutdown(self) -> None:
+        if self._shutdown_complete:
+            return
+        self._shutdown_complete = True
+        self.save_current_settings(False)
+        self._discord_bot.close()
+        self._meshcore.close()
+        self.tray_icon.hide()
+        logging.getLogger().removeHandler(self._log_handler)
 
     def _card(self) -> tuple[QFrame, QVBoxLayout]:
         frame = QFrame()
@@ -393,4 +453,18 @@ class MainWindow(QMainWindow):
         self.log_view.appendPlainText(message); bar = self.log_view.verticalScrollBar(); bar.setValue(bar.maximum())
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        self.save_current_settings(False); self._discord_bot.close(); self._meshcore.close(); logging.getLogger().removeHandler(self._log_handler); event.accept()
+        if self._tray_available and not self._quitting:
+            self.save_current_settings(False)
+            self.hide()
+            event.ignore()
+            if not self._tray_notice_shown:
+                self._tray_notice_shown = True
+                self.tray_icon.showMessage(
+                    APP_NAME,
+                    "The bridge is still running. Use the tray icon to reopen or exit.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+            return
+        self._shutdown()
+        event.accept()

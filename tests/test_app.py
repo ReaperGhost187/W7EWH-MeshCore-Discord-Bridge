@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
-from w7ewh_bridge.app import MainWindow
+from w7ewh_bridge.app import MainWindow, configure_application_lifetime
 from w7ewh_bridge.dark_app import RouteDialog
 from w7ewh_bridge.settings import AppSettings, BridgeRoute, load_settings, save_settings
 
@@ -20,6 +20,7 @@ class FakeMeshCoreService(QObject):
     def __init__(self) -> None:
         super().__init__()
         self.webhook_url = ""
+        self.closed = False
 
     def set_webhook_url(self, webhook_url: str) -> None:
         self.webhook_url = webhook_url
@@ -31,7 +32,7 @@ class FakeMeshCoreService(QObject):
         return True
 
     def close(self) -> None:
-        return None
+        self.closed = True
 
     def send_from_discord(
         self, text: str, contact_name: str, room_password: str
@@ -62,6 +63,55 @@ class MainWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication(["test-app"])
+
+    def test_application_stays_alive_only_when_system_tray_is_available(self) -> None:
+        window = MainWindow(
+            meshcore_service=FakeMeshCoreService(),
+            discord_bot_service=FakeDiscordBotService(),
+        )
+        try:
+            window._tray_available = True
+            configure_application_lifetime(self.app, window)
+            self.assertFalse(self.app.quitOnLastWindowClosed())
+
+            window._tray_available = False
+            configure_application_lifetime(self.app, window)
+            self.assertTrue(self.app.quitOnLastWindowClosed())
+        finally:
+            window._quitting = True
+            window.close()
+
+    def test_closing_window_hides_to_tray_without_stopping_services(self) -> None:
+        with tempfile.TemporaryDirectory() as local_app_data:
+            previous = os.environ.get("LOCALAPPDATA")
+            os.environ["LOCALAPPDATA"] = local_app_data
+            meshcore = FakeMeshCoreService()
+            discord_bot = FakeDiscordBotService()
+            window = MainWindow(
+                meshcore_service=meshcore,
+                discord_bot_service=discord_bot,
+            )
+            window._tray_available = True
+            window.show()
+            self.app.processEvents()
+            try:
+                window.close()
+                self.app.processEvents()
+
+                self.assertFalse(window.isVisible())
+                self.assertFalse(meshcore.closed)
+                self.assertFalse(discord_bot.closed)
+                self.assertEqual(
+                    [action.text() for action in window.tray_menu.actions()],
+                    ["Open W7EWH MeshCore Discord Bridge", "Exit"],
+                )
+            finally:
+                window._quitting = True
+                window.close()
+                if previous is None:
+                    os.environ.pop("LOCALAPPDATA", None)
+                else:
+                    os.environ["LOCALAPPDATA"] = previous
 
     def test_saving_settings_updates_live_bridge_webhook(self) -> None:
         with tempfile.TemporaryDirectory() as local_app_data:

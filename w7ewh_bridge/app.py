@@ -479,6 +479,10 @@ class MainWindow(QMainWindow):
 from .dark_app import MainWindow as MainWindow  # noqa: E402,F811
 
 
+def configure_application_lifetime(app: QApplication, window: MainWindow) -> None:
+    app.setQuitOnLastWindowClosed(not window._tray_available)
+
+
 def run() -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--smoke-test", action="store_true")
@@ -490,6 +494,7 @@ def run() -> int:
     app.setStyle("Fusion")
 
     window = MainWindow()
+    configure_application_lifetime(app, window)
     window.show()
 
     if args.smoke_test:
@@ -497,6 +502,6 @@ def run() -> int:
             f"SMOKE_TEST: main window shown at {datetime.now().isoformat(timespec='seconds')}",
             flush=True,
         )
-        QTimer.singleShot(2000, window.close)
+        QTimer.singleShot(2000, window.quit_application)
 
     return app.exec()

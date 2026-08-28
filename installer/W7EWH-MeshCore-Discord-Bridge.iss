@@ -1,5 +1,5 @@
 #define MyAppName "W7EWH MeshCore Discord Bridge"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "W7EWH"
 #define MyAppExeName "W7EWH MeshCore Discord Bridge.exe"
 

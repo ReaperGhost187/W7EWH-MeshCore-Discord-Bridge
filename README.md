@@ -32,7 +32,9 @@ Release builds run `build_tools/verify_release_clean.py` before and after packag
 
 ## Current bridge behavior
 
-Implemented:
+### System tray operation
+
+Closing the main window keeps the bridge running in the Windows system tray, so active MeshCore and Discord connections continue operating. Click or double-click the tray icon to reopen the window. Right-click it and choose **Exit** to stop the bridge completely. If Windows does not provide a system tray, closing the window exits normally instead of leaving an inaccessible background process.
 
 - Clean dark-themed PySide6 Windows GUI with Dashboard, Routes, Settings, and Activity tabs
 - COM-port discovery and refresh
