@@ -211,7 +211,7 @@ class MeshCoreService(QObject):
         try:
             device_info = await meshcore.commands.send_device_query()
         except Exception as exc:
-            logger.warning(
+            LOGGER.warning(
                 "Could not query MeshCore channel capacity; scanning %d legacy slots: %s",
                 channel_count,
                 exc,

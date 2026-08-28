@@ -9,6 +9,11 @@ from typing import Any
 import discord
 from PySide6.QtCore import QObject, Signal
 
+from .command_policy import (
+    CommandRateLimiter,
+    format_retry_wait,
+    is_sender_allowlisted,
+)
 from .settings import BridgeRoute
 
 LOGGER = logging.getLogger(__name__)
@@ -21,11 +26,15 @@ class DiscordMessageRouter:
         command_prefix: str,
         forward_message: Callable[..., str],
         routes_provider: Callable[[], list[BridgeRoute]] | None = None,
+        allowlist_provider: Callable[[], tuple[set[str], set[str]]] | None = None,
+        rate_limiter: CommandRateLimiter | None = None,
     ) -> None:
         self._channel_id = channel_id
         self._command_prefix = command_prefix
         self._forward_message = forward_message
         self._routes_provider = routes_provider
+        self._allowlist_provider = allowlist_provider
+        self._rate_limiter = rate_limiter or CommandRateLimiter()
 
     async def handle(self, message: Any) -> None:
         if message.author.bot or message.webhook_id is not None:
@@ -51,10 +60,35 @@ class DiscordMessageRouter:
         remainder = message.content[len(self._command_prefix) :]
         if remainder and not remainder[0].isspace():
             return
+        if not await self._is_authorized(message):
+            LOGGER.warning(
+                "Denied MeshCore command from Discord user %s.",
+                getattr(message.author, "id", "unknown"),
+            )
+            await message.reply(
+                "❌ You are not authorized to send MeshCore messages.",
+                mention_author=False,
+            )
+            return
         command_text = remainder.strip()
         if not command_text:
             await message.reply(
                 f"Usage: `{self._command_prefix} message to send`",
+                mention_author=False,
+            )
+            return
+        user_id = str(getattr(message.author, "id", "") or "")
+        route_key = (
+            route.discord_channel_id
+            if route is not None
+            else str(self._channel_id)
+        )
+        wait = self._rate_limiter.acquire(user_id, route_key)
+        if wait > 0:
+            seconds = format_retry_wait(wait)
+            await message.reply(
+                f"⏳ Please wait {seconds} second{'s' if seconds != 1 else ''} "
+                "before sending another MeshCore message.",
                 mention_author=False,
             )
             return
@@ -70,6 +104,53 @@ class DiscordMessageRouter:
             await message.reply(f"❌ {str(exc)[:300]}", mention_author=False)
             return
         await message.reply(f"✅ {result}", mention_author=False)
+
+    async def _is_authorized(self, message: Any) -> bool:
+        allowed_users, allowed_roles = (
+            self._allowlist_provider()
+            if self._allowlist_provider is not None
+            else (set(), set())
+        )
+        return is_sender_allowlisted(
+            str(getattr(message.author, "id", "") or ""),
+            await self._author_role_ids(message),
+            allowed_users,
+            allowed_roles,
+        )
+
+    @staticmethod
+    async def _author_role_ids(message: Any) -> set[str]:
+        roles = getattr(message.author, "roles", None)
+        if roles:
+            return {
+                str(role.id)
+                for role in roles
+                if getattr(role, "id", None) is not None
+            }
+        guild = getattr(message, "guild", None)
+        author_id = getattr(message.author, "id", None)
+        if guild is None or author_id is None:
+            return set()
+        member = None
+        getter = getattr(guild, "get_member", None)
+        if callable(getter):
+            member = getter(author_id)
+        if member is None and hasattr(guild, "fetch_member"):
+            try:
+                member = await guild.fetch_member(author_id)
+            except Exception:
+                LOGGER.warning(
+                    "Could not fetch Discord member %s for allowlist check.",
+                    author_id,
+                )
+                return set()
+        if member is None:
+            return set()
+        return {
+            str(role.id)
+            for role in getattr(member, "roles", [])
+            if getattr(role, "id", None) is not None
+        }
 
 
 class DiscordBotService(QObject):
@@ -91,6 +172,8 @@ class DiscordBotService(QObject):
         self._channel_id = 0
         self._command_prefix = "!mesh"
         self._routes: list[BridgeRoute] = []
+        self._allowed_user_ids: set[str] = set()
+        self._allowed_role_ids: set[str] = set()
         self._stopping = False
 
     @property
@@ -99,6 +182,12 @@ class DiscordBotService(QObject):
 
     def set_routes(self, routes: list[BridgeRoute]) -> None:
         self._routes = list(routes)
+
+    def set_allowlist(
+        self, user_ids: list[str] | set[str], role_ids: list[str] | set[str]
+    ) -> None:
+        self._allowed_user_ids = {str(user_id).strip() for user_id in user_ids if str(user_id).strip()}
+        self._allowed_role_ids = {str(role_id).strip() for role_id in role_ids if str(role_id).strip()}
 
     def start(
         self,
@@ -148,19 +237,31 @@ class DiscordBotService(QObject):
             command_prefix=self._command_prefix,
             forward_message=self._forward_message,
             routes_provider=lambda: self._routes,
+            allowlist_provider=lambda: (
+                set(self._allowed_user_ids),
+                set(self._allowed_role_ids),
+            ),
         )
 
         @client.event
         async def on_ready() -> None:
+            if not self._allowed_user_ids and not self._allowed_role_ids:
+                LOGGER.warning(
+                    "Discord command allowlist is empty; !mesh commands are denied."
+                )
             LOGGER.info(
                 "Discord bot connected as %s; watching channel %s for %s commands.",
                 client.user,
                 self._channel_id,
                 self._command_prefix,
             )
+            allowlist_note = ""
+            if not self._allowed_user_ids and not self._allowed_role_ids:
+                allowlist_note = " — command allowlist is empty, so !mesh is denied"
             self.state_changed.emit(
                 "connected",
-                f"Connected as {client.user} — command: {self._command_prefix} message",
+                f"Connected as {client.user} — command: {self._command_prefix} message"
+                f"{allowlist_note}",
             )
             self.channels_changed.emit(self._collect_channels(client))
 
