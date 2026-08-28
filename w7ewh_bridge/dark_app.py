@@ -37,7 +37,15 @@ from serial.tools import list_ports
 from .discord_bot_service import DiscordBotService
 from .discord_service import DiscordWebhookTester
 from .meshcore_service import MeshCoreService
-from .settings import AppSettings, BridgeRoute, load_settings, save_settings, settings_path
+from .settings import (
+    AppSettings,
+    BridgeRoute,
+    format_id_list,
+    load_settings,
+    parse_id_list,
+    save_settings,
+    settings_path,
+)
 
 APP_NAME = "W7EWH MeshCore Discord Bridge"
 LOGGER = logging.getLogger(__name__)
@@ -191,6 +199,7 @@ class MainWindow(QMainWindow):
             self._meshcore.set_routes(self._routes)
         if hasattr(self._meshcore, "set_route_sender") and hasattr(self._discord_bot, "send_meshcore_message"):
             self._meshcore.set_route_sender(self._discord_bot.send_meshcore_message)
+        self._apply_allowlist()
         self._discord = DiscordWebhookTester()
         self._log_emitter = LogEmitter()
         self._log_handler = GuiLogHandler(self._log_emitter)
@@ -328,11 +337,26 @@ class MainWindow(QMainWindow):
         hint = QLabel("Optional: unmatched incoming MeshCore messages can still use the existing webhook."); hint.setObjectName("Muted"); webhook_layout.addWidget(hint)
         self.webhook_edit = QLineEdit(self._settings.discord_webhook_url); self.webhook_edit.setEchoMode(QLineEdit.EchoMode.Password); self.webhook_edit.setPlaceholderText("https://discord.com/api/webhooks/…"); webhook_layout.addWidget(self.webhook_edit)
         row = QHBoxLayout(); self.show_webhook_checkbox = QCheckBox("Show URL"); self.test_webhook_button = QPushButton("Test webhook"); row.addWidget(self.show_webhook_checkbox); row.addStretch(); row.addWidget(self.test_webhook_button); webhook_layout.addLayout(row); layout.addWidget(webhook)
+        auth, auth_layout = self._card(); title = QLabel("Command authorization"); title.setObjectName("SectionTitle"); auth_layout.addWidget(title)
+        hint = QLabel("Deny by default: only these Discord snowflake IDs may send MeshCore commands. Usernames are ignored. Enable Developer Mode in Discord, then right-click a user or role and copy its ID.")
+        hint.setObjectName("Muted"); hint.setWordWrap(True); auth_layout.addWidget(hint)
+        self.allowlist_warning = QLabel(); self.allowlist_warning.setWordWrap(True); auth_layout.addWidget(self.allowlist_warning)
+        form = QFormLayout()
+        self.allowed_users_edit = QPlainTextEdit(format_id_list(self._settings.allowed_discord_user_ids))
+        self.allowed_users_edit.setPlaceholderText("One Discord user ID per line")
+        self.allowed_users_edit.setFixedHeight(90)
+        self.allowed_roles_edit = QPlainTextEdit(format_id_list(self._settings.allowed_discord_role_ids))
+        self.allowed_roles_edit.setPlaceholderText("One Discord role ID per line")
+        self.allowed_roles_edit.setFixedHeight(90)
+        form.addRow("Allowed user IDs", self.allowed_users_edit)
+        form.addRow("Allowed role IDs", self.allowed_roles_edit)
+        auth_layout.addLayout(form); layout.addWidget(auth)
         row = QHBoxLayout(); row.addStretch(); self.save_button = QPushButton("Save settings"); self.save_button.setObjectName("Primary"); row.addWidget(self.save_button); layout.addLayout(row); layout.addStretch()
         self.tabs.addTab(tab, "Settings")
         self.channel_id_edit = QLineEdit(self._settings.discord_channel_id)
         self.destination_edit = QLineEdit(self._settings.meshcore_destination_name)
         self.room_password_edit = QLineEdit(self._settings.meshcore_room_password)
+        self._refresh_allowlist_warning()
 
     def _build_log_tab(self) -> None:
         tab = QWidget(); layout = QVBoxLayout(tab); layout.setContentsMargins(16, 16, 16, 16)
@@ -347,6 +371,8 @@ class MainWindow(QMainWindow):
         self.show_webhook_checkbox.toggled.connect(lambda shown: self.webhook_edit.setEchoMode(QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password))
         self.show_bot_secrets_checkbox.toggled.connect(lambda shown: self.bot_token_edit.setEchoMode(QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password))
         self.test_webhook_button.clicked.connect(self.test_webhook); self._discord.finished.connect(self._webhook_finished)
+        self.allowed_users_edit.textChanged.connect(self._refresh_allowlist_warning)
+        self.allowed_roles_edit.textChanged.connect(self._refresh_allowlist_warning)
         self._meshcore.state_changed.connect(self._set_mesh_state); self._discord_bot.state_changed.connect(self._set_bot_state)
         if hasattr(self._meshcore, "targets_changed"): self._meshcore.targets_changed.connect(self._set_mesh_targets)
         if hasattr(self._discord_bot, "channels_changed"): self._discord_bot.channels_changed.connect(self._set_discord_channels)
@@ -413,12 +439,50 @@ class MainWindow(QMainWindow):
         self.route_count_label.setText(f"{len(self._routes)} route{'s' if len(self._routes) != 1 else ''}")
 
     def _current_settings(self) -> AppSettings:
-        return replace(self._settings, com_port=self.current_port(), discord_webhook_url=self.webhook_edit.text().strip(), discord_bot_token=self.bot_token_edit.text().strip(), discord_channel_id=self.channel_id_edit.text().strip(), meshcore_destination_name=self.destination_edit.text().strip(), meshcore_room_password=self.room_password_edit.text(), discord_command_prefix=self.command_prefix_edit.text().strip() or "!mesh", routes=list(self._routes))
+        return replace(
+            self._settings,
+            com_port=self.current_port(),
+            discord_webhook_url=self.webhook_edit.text().strip(),
+            discord_bot_token=self.bot_token_edit.text().strip(),
+            discord_channel_id=self.channel_id_edit.text().strip(),
+            meshcore_destination_name=self.destination_edit.text().strip(),
+            meshcore_room_password=self.room_password_edit.text(),
+            discord_command_prefix=self.command_prefix_edit.text().strip() or "!mesh",
+            routes=list(self._routes),
+            allowed_discord_user_ids=parse_id_list(self.allowed_users_edit.toPlainText()),
+            allowed_discord_role_ids=parse_id_list(self.allowed_roles_edit.toPlainText()),
+        )
+
+    def _apply_allowlist(self) -> None:
+        if hasattr(self._discord_bot, "set_allowlist"):
+            self._discord_bot.set_allowlist(
+                parse_id_list(self.allowed_users_edit.toPlainText())
+                if hasattr(self, "allowed_users_edit")
+                else self._settings.allowed_discord_user_ids,
+                parse_id_list(self.allowed_roles_edit.toPlainText())
+                if hasattr(self, "allowed_roles_edit")
+                else self._settings.allowed_discord_role_ids,
+            )
+
+    def _refresh_allowlist_warning(self) -> None:
+        users = parse_id_list(self.allowed_users_edit.toPlainText())
+        roles = parse_id_list(self.allowed_roles_edit.toPlainText())
+        if users or roles:
+            self.allowlist_warning.setText(
+                f"{len(users)} user ID(s) and {len(roles)} role ID(s) may send MeshCore commands."
+            )
+            self.allowlist_warning.setStyleSheet("color: #6ee7b7;")
+        else:
+            self.allowlist_warning.setText(
+                "No IDs configured — all !mesh commands are denied."
+            )
+            self.allowlist_warning.setStyleSheet("color: #fda4af;")
 
     def save_current_settings(self, show_confirmation: bool = True) -> None:
         self._settings = self._current_settings(); save_settings(self._settings); self._meshcore.set_webhook_url(self._settings.discord_webhook_url)
         if hasattr(self._meshcore, "set_routes"): self._meshcore.set_routes(self._routes)
         if hasattr(self._discord_bot, "set_routes"): self._discord_bot.set_routes(self._routes)
+        self._apply_allowlist()
         if show_confirmation: QMessageBox.information(self, APP_NAME, "Settings and routes saved.")
 
     def start_discord_bot(self) -> None:
@@ -426,6 +490,7 @@ class MainWindow(QMainWindow):
         enabled = [route for route in self._routes if route.enabled]
         channel_id = enabled[0].discord_channel_id if enabled else self._settings.discord_channel_id
         if hasattr(self._discord_bot, "set_routes"): self._discord_bot.set_routes(self._routes)
+        self._apply_allowlist()
         self._discord_bot.start(self._settings.discord_bot_token, channel_id, self._settings.discord_command_prefix)
 
     def _forward_route_message(self, route: BridgeRoute, text: str) -> str:

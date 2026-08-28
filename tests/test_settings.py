@@ -9,12 +9,19 @@ from w7ewh_bridge.settings import (
     AppSettings,
     BridgeRoute,
     load_settings,
+    parse_id_list,
     save_settings,
     settings_path,
 )
 
 
 class SettingsTests(unittest.TestCase):
+    def test_parse_id_list_keeps_unique_snowflakes(self) -> None:
+        self.assertEqual(
+            parse_id_list("111, 222\n111 ;333 extra"),
+            ["111", "222", "333"],
+        )
+
     def test_discord_bot_and_meshcore_destination_settings_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as local_app_data:
             previous = os.environ.get("LOCALAPPDATA")
@@ -105,6 +112,26 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(
                     loaded.routes[0].meshcore_target_name, "The Olive Branch"
                 )
+            finally:
+                if previous is None:
+                    os.environ.pop("LOCALAPPDATA", None)
+                else:
+                    os.environ["LOCALAPPDATA"] = previous
+
+    def test_allowlist_ids_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as local_app_data:
+            previous = os.environ.get("LOCALAPPDATA")
+            os.environ["LOCALAPPDATA"] = local_app_data
+            try:
+                save_settings(
+                    AppSettings(
+                        allowed_discord_user_ids=["111", "222", "111"],
+                        allowed_discord_role_ids=["555"],
+                    )
+                )
+                loaded = load_settings()
+                self.assertEqual(loaded.allowed_discord_user_ids, ["111", "222"])
+                self.assertEqual(loaded.allowed_discord_role_ids, ["555"])
             finally:
                 if previous is None:
                     os.environ.pop("LOCALAPPDATA", None)

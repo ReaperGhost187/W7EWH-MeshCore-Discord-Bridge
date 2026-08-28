@@ -218,6 +218,26 @@ class MainWindowTests(unittest.TestCase):
         finally:
             dialog.close()
 
+    def test_empty_allowlist_warns_that_commands_are_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as local_app_data:
+            previous = os.environ.get("LOCALAPPDATA")
+            os.environ["LOCALAPPDATA"] = local_app_data
+            window = MainWindow(
+                meshcore_service=FakeMeshCoreService(),
+                discord_bot_service=FakeDiscordBotService(),
+            )
+            try:
+                self.assertIn("denied", window.allowlist_warning.text().casefold())
+                window.allowed_users_edit.setPlainText("123456789012345678")
+                self.assertIn("1 user ID", window.allowlist_warning.text())
+            finally:
+                window._quitting = True
+                window.close()
+                if previous is None:
+                    os.environ.pop("LOCALAPPDATA", None)
+                else:
+                    os.environ["LOCALAPPDATA"] = previous
+
 
 if __name__ == "__main__":
     unittest.main()

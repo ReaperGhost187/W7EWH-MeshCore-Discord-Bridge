@@ -9,8 +9,25 @@ from types import SimpleNamespace
 import discord
 from PySide6.QtCore import QCoreApplication
 
+from w7ewh_bridge.command_policy import CommandRateLimiter
 from w7ewh_bridge.discord_bot_service import DiscordBotService, DiscordMessageRouter
 from w7ewh_bridge.settings import BridgeRoute
+
+AUTHORIZED_USER_ID = "111222333"
+
+
+def _router(
+    forward_message,
+    **kwargs: object,
+) -> DiscordMessageRouter:
+    options: dict[str, object] = {
+        "channel_id": 123456789012345678,
+        "command_prefix": "!mesh",
+        "forward_message": forward_message,
+        "allowlist_provider": lambda: ({AUTHORIZED_USER_ID}, set()),
+    }
+    options.update(kwargs)
+    return DiscordMessageRouter(**options)
 
 
 class FakeMessage:
@@ -20,11 +37,18 @@ class FakeMessage:
         channel_id: int = 123456789012345678,
         author_is_bot: bool = False,
         webhook_id: int | None = None,
+        author_id: int = 111222333,
+        role_ids: list[int] | None = None,
     ) -> None:
         self.content = content
         self.channel = SimpleNamespace(id=channel_id)
-        self.author = SimpleNamespace(bot=author_is_bot)
+        self.author = SimpleNamespace(
+            bot=author_is_bot,
+            id=author_id,
+            roles=[SimpleNamespace(id=role_id) for role_id in (role_ids or [])],
+        )
         self.webhook_id = webhook_id
+        self.guild = None
         self.replies: list[tuple[str, bool]] = []
 
     async def reply(self, text: str, mention_author: bool) -> None:
@@ -65,10 +89,8 @@ class RejectingDiscordClient(FakeDiscordClient):
 class DiscordMessageRouterTests(unittest.IsolatedAsyncioTestCase):
     async def test_prefixed_channel_message_is_forwarded_to_meshcore(self) -> None:
         forwarded: list[str] = []
-        router = DiscordMessageRouter(
-            channel_id=123456789012345678,
-            command_prefix="!mesh",
-            forward_message=lambda text: forwarded.append(text) or "Sent to room.",
+        router = _router(
+            lambda text: forwarded.append(text) or "Sent to room.",
         )
         message = FakeMessage("!mesh Hello Olive Branch")
 
@@ -89,10 +111,8 @@ class DiscordMessageRouterTests(unittest.IsolatedAsyncioTestCase):
         for message in ignored_messages:
             with self.subTest(content=message.content):
                 forwarded: list[str] = []
-                router = DiscordMessageRouter(
-                    channel_id=123456789012345678,
-                    command_prefix="!mesh",
-                    forward_message=lambda text: forwarded.append(text) or "sent",
+                router = _router(
+                    lambda text: forwarded.append(text) or "sent",
                 )
 
                 await router.handle(message)
@@ -102,10 +122,8 @@ class DiscordMessageRouterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_empty_command_gets_usage_reply(self) -> None:
         forwarded: list[str] = []
-        router = DiscordMessageRouter(
-            channel_id=123456789012345678,
-            command_prefix="!mesh",
-            forward_message=lambda text: forwarded.append(text) or "sent",
+        router = _router(
+            lambda text: forwarded.append(text) or "sent",
         )
         message = FakeMessage("!mesh")
 
@@ -121,11 +139,7 @@ class DiscordMessageRouterTests(unittest.IsolatedAsyncioTestCase):
         def fail_to_send(_text: str) -> str:
             raise ConnectionError("W7EWHPC is not connected.")
 
-        router = DiscordMessageRouter(
-            channel_id=123456789012345678,
-            command_prefix="!mesh",
-            forward_message=fail_to_send,
-        )
+        router = _router(fail_to_send)
         message = FakeMessage("!mesh Are you there?")
 
         await router.handle(message)
@@ -153,17 +167,76 @@ class DiscordMessageRouterTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         forwarded: list[tuple[BridgeRoute, str]] = []
-        router = DiscordMessageRouter(
+        router = _router(
+            lambda route, text: forwarded.append((route, text)) or "sent",
             channel_id=0,
-            command_prefix="!mesh",
-            forward_message=lambda route, text: forwarded.append((route, text))
-            or "sent",
             routes_provider=lambda: routes,
         )
 
         await router.handle(FakeMessage("!mesh CQ"))
 
         self.assertEqual(forwarded, [(routes[0], "CQ")])
+
+    async def test_empty_allowlist_denies_prefixed_commands(self) -> None:
+        forwarded: list[str] = []
+        router = _router(
+            lambda text: forwarded.append(text) or "sent",
+            allowlist_provider=lambda: (set(), set()),
+        )
+        message = FakeMessage("!mesh Hello")
+
+        await router.handle(message)
+
+        self.assertEqual(forwarded, [])
+        self.assertEqual(
+            message.replies,
+            [("❌ You are not authorized to send MeshCore messages.", False)],
+        )
+
+    async def test_matching_role_id_authorizes_sender(self) -> None:
+        forwarded: list[str] = []
+        router = _router(
+            lambda text: forwarded.append(text) or "sent",
+            allowlist_provider=lambda: (set(), {"555"}),
+        )
+        message = FakeMessage("!mesh Hello", author_id=999, role_ids=[555])
+
+        await router.handle(message)
+
+        self.assertEqual(forwarded, ["Hello"])
+
+    async def test_rate_limit_blocks_repeat_sends_before_forwarding(self) -> None:
+        clock = {"now": 10.0}
+
+        def now() -> float:
+            return clock["now"]
+
+        forwarded: list[str] = []
+        router = _router(
+            lambda text: forwarded.append(text) or "sent",
+            rate_limiter=CommandRateLimiter(
+                user_seconds=5,
+                route_seconds=3,
+                global_seconds=2,
+                clock=now,
+            ),
+        )
+
+        first = FakeMessage("!mesh first")
+        second = FakeMessage("!mesh second")
+        await router.handle(first)
+        await router.handle(second)
+
+        self.assertEqual(forwarded, ["first"])
+        self.assertEqual(
+            second.replies,
+            [
+                (
+                    "⏳ Please wait 5 seconds before sending another MeshCore message.",
+                    False,
+                )
+            ],
+        )
 
 
 class DiscordBotServiceTests(unittest.TestCase):
@@ -259,6 +332,7 @@ class DiscordBotServiceTests(unittest.TestCase):
             client_factory=lambda **_kwargs: client,
         )
         service.set_routes([route])
+        service.set_allowlist([AUTHORIZED_USER_ID], [])
         service.start("secret-token", "123456789012345678", "!mesh")
         self.assertTrue(client.started.wait(timeout=3))
         try:

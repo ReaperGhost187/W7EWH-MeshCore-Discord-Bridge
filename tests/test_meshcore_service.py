@@ -271,6 +271,24 @@ class MeshCoreServiceTests(unittest.IsolatedAsyncioTestCase):
         meshcore.commands.send_device_query.assert_awaited_once_with()
         self.assertEqual(meshcore.commands.get_channel.await_count, 4)
 
+    async def test_discovery_falls_back_when_device_query_fails(self) -> None:
+        meshcore = FakeConnectedMeshCore()
+        meshcore.commands.send_device_query = AsyncMock(
+            side_effect=RuntimeError("companion query failed")
+        )
+        service = MeshCoreService()
+        service._meshcore = meshcore
+        try:
+            targets = await service._discover_targets()
+        finally:
+            service.close()
+
+        self.assertTrue(any(target["type"] == "channel" for target in targets))
+        self.assertEqual(
+            meshcore.commands.get_channel.await_count,
+            MeshCoreService.LEGACY_CHANNEL_SCAN_LIMIT,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
